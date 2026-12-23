@@ -2,10 +2,39 @@
 
 from types import SimpleNamespace
 
+from homeassistant.helpers.entity import EntityDescription
 from homeassistant.util import slugify as util_slugify
+import pytest
 
 from custom_components.webastoconnect.base import WebastoBaseEntity, webasto_device_name
 from custom_components.webastoconnect.sensor import WebastoConnectSensor
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected_sw", "expected_hw"),
+    [
+        ({"sw_version": 152, "hw_version": 41.5}, "152", "41.5"),
+        ({"sw_version": "001.2", "hw_version": "A.1"}, "001.2", "A.1"),
+        ({"sw_version": 0, "hw_version": None}, "0", None),
+        ({"sw_version": None, "hw_version": 0}, None, "0"),
+        ({}, "Unknown", "Unknown"),
+        (None, "Unknown", "Unknown"),
+    ],
+)
+def test_device_registry_versions(
+    settings: dict | None, expected_sw: str | None, expected_hw: str | None
+) -> None:
+    """Convert numeric versions to strings while preserving text and nulls."""
+    device = SimpleNamespace(device_id=1, name="Car", settings=settings)
+    coordinator = SimpleNamespace(
+        config_entry=None, hass=None, cloud=SimpleNamespace(devices={1: device})
+    )
+    entity = WebastoBaseEntity(
+        1, coordinator, EntityDescription(key="temperature", name="Temperature")
+    )
+
+    assert entity.device_info["sw_version"] == expected_sw
+    assert entity.device_info["hw_version"] == expected_hw
 
 
 def test_device_name_uses_app_alias_when_device_name_is_id() -> None:
