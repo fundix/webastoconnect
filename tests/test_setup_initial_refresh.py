@@ -80,6 +80,10 @@ async def test_setup_skips_first_refresh_when_connect_hydrates_devices(
     monkeypatch.setattr(
         integration, "_async_update_device_registry_name", update_device_name_mock
     )
+    migrate_outputs_mock = Mock()
+    monkeypatch.setattr(
+        integration, "_async_migrate_output_unique_ids", migrate_outputs_mock
+    )
 
     hass = _mock_hass_for_setup()
     entry = SimpleNamespace(entry_id="entry-1", data={CONF_EMAIL: "a@b.c"}, options={})
@@ -91,7 +95,10 @@ async def test_setup_skips_first_refresh_when_connect_hydrates_devices(
     coordinator.cloud.connect.assert_awaited_once()
     coordinator.async_set_updated_data.assert_called_once_with(None)
     coordinator.async_config_entry_first_refresh.assert_not_awaited()
-    migrate_mock.assert_awaited_once_with(hass, 1, "Heater", entry)
+    migrate_mock.assert_awaited_once_with(
+        hass, 1, "Heater", entry, coordinator.cloud.devices
+    )
+    migrate_outputs_mock.assert_called_once_with(hass, device)
     update_device_name_mock.assert_awaited_once_with(hass, entry, 1, "Heater")
 
 

@@ -1,6 +1,6 @@
 """Add Webasto ThermoConnect support to Home Assistant."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import logging
 from pathlib import Path
@@ -13,7 +13,7 @@ from homeassistant.components.lovelace.const import (
     MODE_STORAGE,
 )
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
-from homeassistant.const import CONF_EMAIL, CONF_TYPE, CONF_URL
+from homeassistant.const import CONF_EMAIL, CONF_TYPE, CONF_URL, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
@@ -25,6 +25,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.loader import async_get_integration
 from homeassistant.util import slugify as util_slugify
+from pywebasto import WebastoDevice
 from pywebasto.enums import Request
 from pywebasto.exceptions import InvalidRequestException, UnauthorizedException
 
@@ -40,7 +41,7 @@ except ImportError:
     TooManyRequestsException = InvalidRequestException
 
 from .api import WebastoConnectUpdateCoordinator
-from .base import webasto_device_name
+from .base import output_unique_id, webasto_device_name
 from .card_install import ensure_card_installed
 from .const import CARD_FILENAME, CARD_WWW_SUBDIR, DOMAIN, PLATFORMS, STARTUP
 from .services import async_register_services, async_unregister_services
@@ -55,6 +56,8 @@ TEMPORARY_ERRORS = (
 )
 PENDING_APPROVAL_ISSUE_ID = "pending_approval"
 RATE_LIMIT_RETRY_SECONDS = 300
+# The icon of the sensor that shows when the main output ends, in all versions.
+END_TIME_ICON = "mdi:timer-outline"
 
 
 @dataclass(slots=True)
@@ -88,8 +91,22 @@ async def _async_migrate_unique_ids(
     heater_id: int,
     heater_name: str,
     entry: ConfigEntry,
+    car_ids: Iterable[int],
 ) -> None:
-    """Migrate unique IDs to new format."""
+    """Migrate unique IDs to new format.
+
+    This is for updates from before version 1.0 and for a unit that was replaced and
+    has a new ID. In both cases the car has no entities of its own yet. Entities are
+    found by the name of the car here, which may be a part of another car's name.
+    """
+    registry = er.async_get(hass)
+    if any(
+        entity_entry.platform == DOMAIN
+        and entity_entry.unique_id.startswith(util_slugify(str(heater_id)))
+        for entity_entry in registry.entities.values()
+    ):
+        return
+    migrated = tuple(util_slugify(str(car_id)) for car_id in car_ids)
 
     @callback
     def _async_migrator(entity_entry: er.RegistryEntry) -> dict[str, Any] | None:
@@ -97,6 +114,9 @@ async def _async_migrate_unique_ids(
         updates = None
         entity_unique_id = entity_entry.unique_id
         entity_name = entity_entry.original_name
+
+        if entity_unique_id.startswith(migrated):
+            return None
 
         if heater_name.lower() not in str(entity_entry.suggested_object_id):
             LOGGER.debug(
@@ -117,6 +137,14 @@ async def _async_migrate_unique_ids(
             )
             return None
 
+        if registry.async_get_entity_id(entity_entry.domain, DOMAIN, new_unique_id):
+            LOGGER.debug(
+                "Skipping entity '%s' during migration, unique_id '%s' is already used",
+                entity_entry.entity_id,
+                new_unique_id,
+            )
+            return None
+
         LOGGER.debug(
             "Migrating entity '%s' unique_id from '%s' to '%s'",
             entity_entry.entity_id,
@@ -132,6 +160,82 @@ async def _async_migrate_unique_ids(
         entry.entry_id,
         _async_migrator,
     )
+
+
+@callback
+def _async_migrate_output_unique_ids(
+    hass: HomeAssistant, device: WebastoDevice
+) -> None:
+    """Give the outputs of a car unique IDs that do not depend on their names.
+
+    Up to version 1.2.4 these were built from the names in ThermoConnect. Heating
+    and ventilation have a name each, although they are the same output.
+    """
+    registry = er.async_get(hass)
+    car_id = util_slugify(str(device.device_id))
+    entries = [
+        entity_entry
+        for entity_entry in registry.entities.values()
+        if entity_entry.platform == DOMAIN
+        and f"{entity_entry.unique_id}_".startswith(f"{car_id}_")
+        and entity_entry.unique_id != f"{car_id}_ventilation_mode"
+    ]
+
+    def called(entity_entry: er.RegistryEntry, *names: str | bool) -> bool:
+        """Return whether the integration last registered one of these names."""
+        # An output that was no longer reported lost its name, but not its unique ID.
+        last_name = (
+            util_slugify(entity_entry.original_name)
+            if entity_entry.original_name
+            else entity_entry.unique_id.removeprefix(f"{car_id}_")
+        )
+        return last_name in [util_slugify(name) for name in names if name]
+
+    # A name does not prove which output an entity belongs to, and the entity of
+    # another one must never start the heater. But only the main output had an icon.
+    switches = [entry for entry in entries if entry.domain == Platform.SWITCH]
+    main = [entry for entry in switches if entry.original_icon]
+    auxiliary = [entry for entry in switches if not entry.original_icon]
+    end_time = [entry for entry in entries if entry.original_icon == END_TIME_ICON]
+
+    # The names are False for outputs that the cloud does not report.
+    main_name = device.output_main_name
+    aux1_name, aux2_name = device.output_aux1_name, device.output_aux2_name
+    aux1 = [entry for entry in auxiliary if called(entry, aux1_name, "Output 1")]
+    aux2 = [entry for entry in auxiliary if called(entry, aux2_name, "Output 2")]
+    if len([entry for entry in aux1 if entry in aux2]) > 1:
+        # Both have the same name. Better no switch than one for the wrong relay.
+        aux1 = aux2 = []
+
+    migrated = set()
+    for domain, key, name, candidates in (
+        (Platform.SWITCH, "main_output", main_name, main),
+        (Platform.SENSOR, "main_output_end_time", f"{main_name} ends", end_time),
+        (Platform.SWITCH, "aux1_output", aux1_name, aux1),
+        (Platform.SWITCH, "aux2_output", aux2_name, aux2),
+    ):
+        unique_id = output_unique_id(device.device_id, key)
+        candidates = [entry for entry in candidates if entry.id not in migrated]
+        if (
+            not name
+            or not candidates
+            or registry.async_get_entity_id(domain, DOMAIN, unique_id)
+        ):
+            continue
+        # A new name could leave the former entity behind. Version 1.2.4 would use
+        # the one with the current name, of the others the last used changed last.
+        in_use = max(
+            candidates,
+            key=lambda entry, name=name: (called(entry, name), entry.modified_at),
+        )
+        LOGGER.debug(
+            "Migrating output '%s' unique_id from '%s' to '%s'",
+            in_use.entity_id,
+            in_use.unique_id,
+            unique_id,
+        )
+        registry.async_update_entity(in_use.entity_id, new_unique_id=unique_id)
+        migrated.add(in_use.id)
 
 
 async def _async_update_device_registry_name(
@@ -331,7 +435,10 @@ async def _async_setup(
         LOGGER.debug("Found device: %s", device_name)
         await _async_update_device_registry_name(hass, entry, id, device_name)
         # Migrate unique IDs
-        await _async_migrate_unique_ids(hass, id, device_name, entry)
+        await _async_migrate_unique_ids(
+            hass, id, device_name, entry, coordinator.cloud.devices
+        )
+        _async_migrate_output_unique_ids(hass, device)
 
     return coordinator
 
