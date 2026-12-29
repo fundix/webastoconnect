@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 from typing import Any, TypeAlias
 
+from aiohttp import ClientError
 from homeassistant.components.lovelace.const import (
     CONF_RESOURCE_TYPE_WS,
     LOVELACE_DATA,
@@ -45,7 +46,15 @@ from .const import CARD_FILENAME, CARD_WWW_SUBDIR, DOMAIN, PLATFORMS, STARTUP
 from .services import async_register_services, async_unregister_services
 
 LOGGER = logging.getLogger(__name__)
+# The cloud cannot be reached or its answer makes no sense, later it may work again.
+TEMPORARY_ERRORS = (
+    ClientError,
+    InvalidRequestException,
+    InvalidResponseException,
+    UnicodeDecodeError,
+)
 PENDING_APPROVAL_ISSUE_ID = "pending_approval"
+RATE_LIMIT_RETRY_SECONDS = 300
 
 
 @dataclass(slots=True)
@@ -182,17 +191,34 @@ async def _async_webapi_device_names(
     try:
         data = await coordinator.cloud._call(Request.GET_DATA_NOPOLL)  # noqa: SLF001
     except (
-        InvalidRequestException,
+        *TEMPORARY_ERRORS,
         ForbiddenException,
-        InvalidResponseException,
+        TooManyRequestsException,
+        UnauthorizedException,
     ) as err:
+        names = _known_device_names(coordinator)
+        if not names.keys() >= coordinator.cloud.devices.keys():
+            # The entity IDs of a new car are made from its name.
+            raise
         LOGGER.debug("Could not fetch Webasto webapi device names: %s", err)
-        return {}
+        return names
 
     if not isinstance(data, dict):
         return {}
 
     return _device_names_from_webapi_data(data)
+
+
+def _known_device_names(coordinator: WebastoConnectUpdateCoordinator) -> dict[str, str]:
+    """Return the device names from the last start."""
+    return {
+        identifier: device.name
+        for device in dr.async_entries_for_config_entry(
+            dr.async_get(coordinator.hass), coordinator.config_entry.entry_id
+        )
+        for domain, identifier in device.identifiers
+        if domain == DOMAIN and device.name
+    }
 
 
 async def _async_setup(
@@ -238,24 +264,25 @@ async def _async_setup(
             "Connected to Webasto API for %s",
             entry.options.get(CONF_EMAIL, entry.data.get(CONF_EMAIL)),
         )
+        webapi_device_names = await _async_webapi_device_names(coordinator)
     except UnauthorizedException:
         await coordinator.cloud.close()
         raise ConfigEntryAuthFailed("Invalid email or password specified") from None
-    except (InvalidRequestException, ForbiddenException) as err:
+    except ForbiddenException as err:
         await coordinator.cloud.close()
         raise ConfigEntryError(f"Webasto API rejected setup request: {err}") from err
-    except InvalidResponseException as err:
+    except TEMPORARY_ERRORS as err:
         await coordinator.cloud.close()
         raise ConfigEntryNotReady(
             f"Error connecting to the API - try again later: {err}"
         ) from err
     except TooManyRequestsException as err:
         await coordinator.cloud.close()
-        raise ConfigEntryError(
-            f"Rate limited - reload the integration later: {err}"
-        ) from err
+        rate_limited = ConfigEntryNotReady(f"Rate limited - try again later: {err}")
+        # Older Home Assistant versions ignore this and use their usual delays.
+        rate_limited.retry_after = RATE_LIMIT_RETRY_SECONDS
+        raise rate_limited from err
 
-    webapi_device_names = await _async_webapi_device_names(coordinator)
     coordinator.device_names = webapi_device_names
 
     pending_devices = [

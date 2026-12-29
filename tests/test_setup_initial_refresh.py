@@ -4,14 +4,18 @@ from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
+from aiohttp import ClientPayloadError
 import pytest
 from homeassistant.const import CONF_EMAIL
 from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
     ConfigEntryError,
+    ConfigEntryNotReady,
 )
 from pywebasto.exceptions import (
+    ForbiddenException,
     InvalidRequestException,
+    InvalidResponseException,
     TooManyRequestsException,
     UnauthorizedException,
 )
@@ -164,15 +168,27 @@ async def test_setup_closes_client_when_connect_auth_fails(monkeypatch) -> None:
     created[0].cloud.close.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        InvalidRequestException("503"),
+        InvalidResponseException("no JSON"),
+        ClientPayloadError("connection lost in the middle of an answer"),
+        UnicodeDecodeError("utf-8", b"\xe9", 0, 1, "error page"),
+    ],
+    ids=["unreachable", "invalid answer", "cut off", "not UTF-8"],
+)
 @pytest.mark.asyncio
-async def test_setup_closes_client_when_connect_temporarily_fails(monkeypatch) -> None:
-    """Temporary connect failures during setup should close the pywebasto client."""
+async def test_setup_is_retried_when_connect_temporarily_fails(
+    monkeypatch, error: Exception
+) -> None:
+    """Home Assistant should try again after an outage and the client be closed."""
     created: list[SimpleNamespace] = []
 
     def coordinator_factory(*_args, **_kwargs):
         coordinator = SimpleNamespace(
             cloud=SimpleNamespace(
-                connect=AsyncMock(side_effect=InvalidRequestException("retry later")),
+                connect=AsyncMock(side_effect=error),
                 close=AsyncMock(),
                 devices={},
             ),
@@ -194,15 +210,15 @@ async def test_setup_closes_client_when_connect_temporarily_fails(monkeypatch) -
     hass = _mock_hass_for_setup()
     entry = SimpleNamespace(entry_id="entry-1", data={CONF_EMAIL: "a@b.c"}, options={})
 
-    with pytest.raises(ConfigEntryError):
+    with pytest.raises(ConfigEntryNotReady):
         await integration._async_setup(hass, entry)
 
     created[0].cloud.close.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_setup_closes_client_when_connect_is_rate_limited(monkeypatch) -> None:
-    """Rate-limited setup should close the pywebasto client."""
+async def test_setup_waits_when_connect_is_rate_limited(monkeypatch) -> None:
+    """A rate limit should be retried, but not before five minutes have passed."""
     created: list[SimpleNamespace] = []
 
     def coordinator_factory(*_args, **_kwargs):
@@ -230,10 +246,74 @@ async def test_setup_closes_client_when_connect_is_rate_limited(monkeypatch) -> 
     hass = _mock_hass_for_setup()
     entry = SimpleNamespace(entry_id="entry-1", data={CONF_EMAIL: "a@b.c"}, options={})
 
-    with pytest.raises(ConfigEntryError) as exc_info:
+    with pytest.raises(ConfigEntryNotReady) as exc_info:
         await integration._async_setup(hass, entry)
 
-    assert "Rate limited" in str(exc_info.value)
+    assert exc_info.value.retry_after == 300
+    created[0].cloud.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_setup_waits_when_the_names_are_rate_limited(monkeypatch) -> None:
+    """The last request of the setup is handled like the ones before."""
+    coordinator = SimpleNamespace(
+        cloud=SimpleNamespace(connect=AsyncMock(), close=AsyncMock(), devices={}),
+    )
+    monkeypatch.setattr(
+        integration, "WebastoConnectUpdateCoordinator", Mock(return_value=coordinator)
+    )
+    monkeypatch.setattr(
+        integration,
+        "async_get_integration",
+        AsyncMock(return_value=SimpleNamespace(version="test", file_path="/tmp")),
+    )
+    monkeypatch.setattr(
+        integration,
+        "_async_webapi_device_names",
+        AsyncMock(side_effect=TooManyRequestsException("too many")),
+    )
+    entry = SimpleNamespace(entry_id="entry-1", data={CONF_EMAIL: "a@b.c"}, options={})
+
+    with pytest.raises(ConfigEntryNotReady) as exc_info:
+        await integration._async_setup(_mock_hass_for_setup(), entry)
+
+    assert exc_info.value.retry_after == 300
+    coordinator.cloud.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_setup_stops_when_access_is_forbidden(monkeypatch) -> None:
+    """A refused account needs the user, so setup should not be retried."""
+    created: list[SimpleNamespace] = []
+
+    def coordinator_factory(*_args, **_kwargs):
+        coordinator = SimpleNamespace(
+            cloud=SimpleNamespace(
+                connect=AsyncMock(side_effect=ForbiddenException("no access")),
+                close=AsyncMock(),
+                devices={},
+            ),
+            async_config_entry_first_refresh=AsyncMock(),
+            async_set_updated_data=Mock(),
+        )
+        created.append(coordinator)
+        return coordinator
+
+    monkeypatch.setattr(
+        integration, "WebastoConnectUpdateCoordinator", coordinator_factory
+    )
+    monkeypatch.setattr(
+        integration,
+        "async_get_integration",
+        AsyncMock(return_value=SimpleNamespace(version="test", file_path="/tmp")),
+    )
+
+    hass = _mock_hass_for_setup()
+    entry = SimpleNamespace(entry_id="entry-1", data={CONF_EMAIL: "a@b.c"}, options={})
+
+    with pytest.raises(ConfigEntryError):
+        await integration._async_setup(hass, entry)
+
     created[0].cloud.close.assert_awaited_once()
 
 
