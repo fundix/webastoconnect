@@ -34,6 +34,15 @@ def webasto_device_name(device: WebastoDevice, fallback_name: str | None = None)
     return device.name
 
 
+def output_unique_id(device_id: int | str, key: str) -> str:
+    """Return the unique ID of an output, which has a name given by the user.
+
+    The hyphen keeps it apart from the IDs that are built from names, slugify
+    never returns one.
+    """
+    return f"{util_slugify(str(device_id))}-{key}"
+
+
 def _device_version(value: str | int | float | None) -> str | None:
     """Return a version string or None for Home Assistant's device registry."""
     return str(value) if value is not None else None
@@ -121,12 +130,15 @@ class WebastoBaseEntity(CoordinatorEntity[DataUpdateCoordinator[None]]):
             self._attr_name = self.entity_description.name_fn(  # type: ignore
                 self._cloud.devices[self._device_id]
             )
+            self._attr_unique_id = output_unique_id(
+                self._cloud.devices[self._device_id].device_id,
+                self.entity_description.key,
+            )
         else:
             self._attr_name = self.entity_description.name  # type: ignore
-
-        self._attr_unique_id = util_slugify(
-            f"{self._cloud.devices[self._device_id].device_id}_{self._attr_name}"
-        )
+            self._attr_unique_id = util_slugify(
+                f"{self._cloud.devices[self._device_id].device_id}_{self._attr_name}"
+            )
 
         settings = self._cloud.devices[self._device_id].settings or {}
 
