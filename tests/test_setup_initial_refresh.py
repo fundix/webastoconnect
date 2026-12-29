@@ -88,7 +88,7 @@ async def test_setup_skips_first_refresh_when_connect_hydrates_devices(
     coordinator.async_set_updated_data.assert_called_once_with(None)
     coordinator.async_config_entry_first_refresh.assert_not_awaited()
     migrate_mock.assert_awaited_once_with(hass, 1, "Heater", entry)
-    update_device_name_mock.assert_awaited_once_with(hass, 1, "Heater")
+    update_device_name_mock.assert_awaited_once_with(hass, entry, 1, "Heater")
 
 
 @pytest.mark.asyncio
