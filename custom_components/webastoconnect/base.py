@@ -34,6 +34,11 @@ def webasto_device_name(device: WebastoDevice, fallback_name: str | None = None)
     return device.name
 
 
+def _device_version(value: str | int | float | None) -> str | None:
+    """Return a version string or None for Home Assistant's device registry."""
+    return str(value) if value is not None else None
+
+
 @dataclass(frozen=True)
 class WebastoConnectBaseEntityDescriptionMixin:
     """Describes a basic Webasto entity."""
@@ -130,8 +135,8 @@ class WebastoBaseEntity(CoordinatorEntity[DataUpdateCoordinator[None]]):
             "name": self._device_name,
             "model": "ThermoConnect",
             "manufacturer": "Webasto",
-            "hw_version": settings.get("hw_version", "Unknown"),
-            "sw_version": settings.get("sw_version", "Unknown"),
+            "hw_version": _device_version(settings.get("hw_version", "Unknown")),
+            "sw_version": _device_version(settings.get("sw_version", "Unknown")),
             "configuration_url": "https://my.webastoconnect.com",
         }
 
